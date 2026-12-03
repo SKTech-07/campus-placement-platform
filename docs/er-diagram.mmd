@@ -1,0 +1,172 @@
+erDiagram
+    users ||--o| student_profiles : "has profile"
+    users ||--o| companies : "recruiter owns"
+    users ||--o{ refresh_tokens : "has"
+    users ||--o{ notifications : "receives"
+    users |o--o{ application_status_history : "changed_by (NULL = system)"
+    departments ||--o{ student_profiles : "belongs to"
+    departments ||--o{ job_eligible_departments : "listed in"
+    job_postings ||--o{ job_eligible_departments : "restricts to"
+    companies ||--o{ job_postings : "posts"
+    drives |o--o{ job_postings : "groups (optional)"
+    student_profiles ||--o{ resumes : "owns"
+    student_profiles ||--o{ applications : "submits"
+    job_postings ||--o{ applications : "receives"
+    resumes ||--o{ applications : "used by (id, student_id)"
+    applications ||--o{ application_status_history : "records"
+    applications ||--o{ interviews : "has rounds"
+    users {
+        BIGINT id PK
+        VARCHAR full_name
+        VARCHAR email UK
+        VARCHAR password_hash
+        VARCHAR role
+        BOOLEAN active
+        BOOLEAN must_change_password
+        DATETIME3 created_at
+        DATETIME3 updated_at
+    }
+    refresh_tokens {
+        BIGINT id PK
+        BIGINT user_id FK
+        CHAR64 token_hash UK
+        DATETIME3 expires_at
+        DATETIME3 revoked_at
+        VARCHAR revoked_reason
+        DATETIME3 created_at
+    }
+    departments {
+        BIGINT id PK
+        VARCHAR code UK
+        VARCHAR name
+        BOOLEAN active
+    }
+    student_profiles {
+        BIGINT id PK
+        BIGINT user_id FK
+        VARCHAR registration_number UK
+        VARCHAR phone
+        BIGINT department_id FK
+        VARCHAR degree
+        SMALLINT graduation_year
+        DECIMAL cgpa
+        DECIMAL tenth_percentage
+        DECIMAL twelfth_percentage
+        SMALLINT active_backlogs
+        TEXT skills
+        BOOLEAN academic_verified
+        DATETIME3 verified_at
+        BIGINT verified_by FK
+        DATETIME3 created_at
+        DATETIME3 updated_at
+    }
+    companies {
+        BIGINT id PK
+        BIGINT recruiter_user_id FK
+        VARCHAR company_name UK
+        VARCHAR company_email
+        VARCHAR contact_phone
+        VARCHAR website
+        VARCHAR industry
+        TEXT description
+        VARCHAR approval_status
+        VARCHAR rejection_reason
+        BIGINT reviewed_by FK
+        DATETIME3 reviewed_at
+        DATETIME3 created_at
+        DATETIME3 updated_at
+    }
+    drives {
+        BIGINT id PK
+        VARCHAR name
+        TEXT description
+        DATE start_date
+        DATE end_date
+        VARCHAR status
+        BIGINT created_by FK
+        DATETIME3 created_at
+        DATETIME3 updated_at
+    }
+    job_postings {
+        BIGINT id PK
+        BIGINT company_id FK
+        BIGINT drive_id FK
+        VARCHAR title
+        VARCHAR job_role
+        TEXT description
+        TEXT required_skills
+        VARCHAR employment_type
+        VARCHAR location
+        DECIMAL salary_min
+        DECIMAL salary_max
+        VARCHAR salary_period
+        DECIMAL min_cgpa
+        DECIMAL min_tenth_percentage
+        DECIMAL min_twelfth_percentage
+        SMALLINT max_active_backlogs
+        SMALLINT graduation_year
+        DATETIME3 application_deadline
+        VARCHAR status
+        DATETIME3 published_at
+        DATETIME3 created_at
+        DATETIME3 updated_at
+    }
+    job_eligible_departments {
+        BIGINT job_id PK
+        BIGINT department_id PK
+    }
+    resumes {
+        BIGINT id PK
+        BIGINT student_id FK
+        VARCHAR original_file_name
+        VARCHAR storage_key UK
+        VARCHAR content_type
+        BIGINT size_bytes
+        BOOLEAN is_default
+        TINYINT default_marker "generated, UK with student_id"
+        DATETIME3 uploaded_at
+    }
+    applications {
+        BIGINT id PK
+        BIGINT student_id FK "UK with job_id; composite FK with resume_id"
+        BIGINT job_id FK
+        BIGINT resume_id FK "composite FK to resumes(id, student_id)"
+        VARCHAR status
+        BIGINT version
+        DATETIME3 applied_at
+        DATETIME3 updated_at
+    }
+    application_status_history {
+        BIGINT id PK
+        BIGINT application_id FK
+        VARCHAR from_status "NULL only for first entry"
+        VARCHAR to_status
+        BIGINT changed_by FK "NULL = system"
+        VARCHAR note
+        DATETIME3 changed_at
+    }
+    interviews {
+        BIGINT id PK
+        BIGINT application_id FK "UK with round_number"
+        SMALLINT round_number
+        VARCHAR round_name
+        DATETIME3 scheduled_at "UTC instant"
+        SMALLINT duration_minutes
+        VARCHAR mode
+        VARCHAR meeting_link
+        VARCHAR venue
+        VARCHAR status
+        BIGINT created_by FK
+        DATETIME3 created_at
+        DATETIME3 updated_at
+    }
+    notifications {
+        BIGINT id PK
+        BIGINT user_id FK
+        VARCHAR type
+        VARCHAR message
+        VARCHAR related_type "polymorphic, no FK"
+        BIGINT related_id "polymorphic, no FK"
+        BOOLEAN is_read
+        DATETIME3 created_at
+    }
