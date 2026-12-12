@@ -4,7 +4,11 @@ erDiagram
     users ||--o{ refresh_tokens : "has"
     users ||--o{ notifications : "receives"
     users |o--o{ application_status_history : "changed_by (NULL = system)"
-    departments ||--o{ student_profiles : "belongs to"
+    users |o--o{ student_profiles : "verified_by"
+    users |o--o{ companies : "reviewed_by"
+    users ||--o{ drives : "created_by"
+    users ||--o{ interviews : "created_by"
+    departments |o--o{ student_profiles : "belongs to"
     departments ||--o{ job_eligible_departments : "listed in"
     job_postings ||--o{ job_eligible_departments : "restricts to"
     companies ||--o{ job_postings : "posts"
@@ -43,7 +47,7 @@ erDiagram
     }
     student_profiles {
         BIGINT id PK
-        BIGINT user_id FK
+        BIGINT user_id FK,UK
         VARCHAR registration_number UK
         VARCHAR phone
         BIGINT department_id FK
@@ -62,7 +66,7 @@ erDiagram
     }
     companies {
         BIGINT id PK
-        BIGINT recruiter_user_id FK
+        BIGINT recruiter_user_id FK,UK
         VARCHAR company_name UK
         VARCHAR company_email
         VARCHAR contact_phone
@@ -112,8 +116,8 @@ erDiagram
         DATETIME3 updated_at
     }
     job_eligible_departments {
-        BIGINT job_id PK
-        BIGINT department_id PK
+        BIGINT job_id PK,FK
+        BIGINT department_id PK,FK
     }
     resumes {
         BIGINT id PK

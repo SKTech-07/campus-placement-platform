@@ -14,6 +14,8 @@ jobs:
           cache: maven
       - run: ./mvnw --batch-mode verify
         working-directory: backend
+      - name: Verify fresh Compose database and backend startup
+        run: bash infra/verify-compose.sh
   frontend-ci:
     runs-on: ubuntu-latest
     steps:
