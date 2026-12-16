@@ -12,18 +12,18 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
-import org.testcontainers.mysql.MySQLContainer;
+
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class DatabaseSchemaTest {
-    static final MySQLContainer mysql = new MySQLContainer("mysql:8.4.13");
+    static TestDatabase mysql;
     Connection db;
 
     @BeforeAll
     static void migrate() throws SQLException {
-        mysql.start();
-        var config = Flyway.configure().dataSource(mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+        mysql=new TestDatabase("schema");
+        var config = Flyway.configure().dataSource(mysql.url, mysql.username, mysql.password);
         config.target("2").load().migrate();
         try (var connection = connect()) {
             var original = rows(connection, "SELECT CONCAT(id, ':', code, ':', name) FROM departments ORDER BY id");
@@ -45,11 +45,11 @@ class DatabaseSchemaTest {
     }
 
     static Connection connect() throws SQLException {
-        return DriverManager.getConnection(mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+        return DriverManager.getConnection(mysql.url, mysql.username, mysql.password);
     }
 
     @AfterAll
-    static void stop() { mysql.stop(); }
+    static void stop() { if (mysql!=null) mysql.close(); }
 
     @BeforeEach
     void populate() throws SQLException {
