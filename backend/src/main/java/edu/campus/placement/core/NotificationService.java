@@ -2,6 +2,10 @@ package edu.campus.placement.core;
 
 import jakarta.persistence.*;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+import org.springframework.beans.factory.annotation.Value;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.annotation.CreatedDate;
@@ -20,22 +24,34 @@ class NotificationService {
         APPLICATION_WITHDRAWN("APPLICATION","Application withdrawn"),
         APPLICATION_STATUS_CHANGED("APPLICATION","Application status changed"),
         JOB_CANCELLED("JOB","Job cancelled"),
+        INTERVIEW_SCHEDULED("INTERVIEW","Interview scheduled"),
+        INTERVIEW_RESCHEDULED("INTERVIEW","Interview rescheduled"),
         INTERVIEW_CANCELLED("INTERVIEW","Interview cancelled");
 
         final String relatedType,message;
         Type(String relatedType,String message) { this.relatedType=relatedType; this.message=message; }
     }
 
-    private record Notice(Type type,long recipient,long relatedId) {}
+    private record Notice(Type type,long recipient,long relatedId,String message) {
+        Notice(Type type,long recipient,long relatedId) { this(type,recipient,relatedId,type.message); }
+    }
+    private final DateTimeFormatter interviewTime;
     private final ApplicationEventPublisher events;
     private final EntityManager entities;
     private final TransactionTemplate delivery;
 
-    NotificationService(ApplicationEventPublisher events,EntityManager entities,PlatformTransactionManager transactions) {
+    NotificationService(ApplicationEventPublisher events,EntityManager entities,PlatformTransactionManager transactions,
+                        @Value("${app.scheduling-zone}") String zone) {
+        interviewTime=DateTimeFormatter.ofPattern("dd MMM uuuu HH:mm 'IST'",Locale.ENGLISH).withZone(ZoneId.of(zone));
         this.events=events;
         this.entities=entities;
         delivery=new TransactionTemplate(transactions);
         delivery.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    }
+
+    void interview(Type type,long student,Interview interview) {
+        String message=type.message+" — "+interviewTime.format(interview.scheduledAt);
+        events.publishEvent(new Notice(type,student,interview.id,message));
     }
 
     void submitted(Application app,long student,long recruiter) {
@@ -59,7 +75,7 @@ class NotificationService {
     @TransactionalEventListener(phase=TransactionPhase.AFTER_COMMIT)
     void deliver(Notice event) {
         try {
-            delivery.executeWithoutResult(tx->entities.persist(new Notification(event.type,event.recipient,event.relatedId)));
+            delivery.executeWithoutResult(tx->entities.persist(new Notification(event.type,event.recipient,event.relatedId,event.message)));
         } catch (RuntimeException failure) {
             LoggerFactory.getLogger(NotificationService.class).warn(
                     "Notification failed type={} recipientId={} relatedId={}",event.type,event.recipient,event.relatedId);
@@ -78,10 +94,10 @@ class Notification {
     @CreatedDate @Column(columnDefinition="datetime(3)") Instant createdAt;
 
     protected Notification() {}
-    Notification(NotificationService.Type event,long recipient,long relatedId) {
+    Notification(NotificationService.Type event,long recipient,long relatedId,String message) {
         userId=recipient;
         type=event.name();
-        message=event.message;
+        this.message=message;
         relatedType=event.relatedType;
         this.relatedId=relatedId;
     }
