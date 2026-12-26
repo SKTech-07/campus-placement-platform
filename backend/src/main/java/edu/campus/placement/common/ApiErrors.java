@@ -39,7 +39,13 @@ public class ApiErrors {
     ResponseEntity<Body> handle(Exception ex, HttpServletRequest request) {
         ApiFailure error;
         List<Field> fields = null;
-        if (ex instanceof ApiFailure e) {
+        if (ex instanceof org.springframework.web.multipart.MaxUploadSizeExceededException) {
+            error = new ApiFailure(HttpStatus.PAYLOAD_TOO_LARGE,"FILE_TOO_LARGE","Maximum file size is 5 MB");
+        } else if (ex instanceof org.springframework.web.multipart.MultipartException
+                || ex instanceof org.springframework.web.multipart.support.MissingServletRequestPartException) {
+            error = ApiFailure.invalid("file","A multipart file is required");
+            fields = List.of(new Field("file",error.getMessage()));
+        } else if (ex instanceof ApiFailure e) {
             error = e;
             if (e.field != null) fields = List.of(new Field(e.field, e.getMessage()));
         } else if (ex instanceof MethodArgumentNotValidException e) {

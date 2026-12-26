@@ -72,6 +72,20 @@ public class ApiDocs {
                 if (op.getTags()!=null && (op.getTags().contains("Departments") || op.getTags().contains("Student profiles"))) {
                     profileAndDepartmentResponses(op, media);
                 }
+                if (op.getTags()!=null && op.getTags().contains("Resumes")) {
+                    responses.put("403",new ApiResponse().description("FORBIDDEN or PASSWORD_CHANGE_REQUIRED").content(media));
+                    responses.put("404",new ApiResponse().description("NOT_FOUND, including inaccessible resumes").content(media));
+                    responses.put("500",new ApiResponse().description("INTERNAL_ERROR").content(media));
+                    if (responses.containsKey("201")) {
+                        responses.put("413",new ApiResponse().description("FILE_TOO_LARGE").content(media));
+                        responses.put("415",new ApiResponse().description("UNSUPPORTED_FILE_TYPE").content(media));
+                        responses.put("422",new ApiResponse().description("RESUME_LIMIT_REACHED").content(media));
+                    }
+                    if (responses.containsKey("204"))
+                        responses.put("422",new ApiResponse().description("RESUME_IN_USE").content(media));
+                    if (responses.containsKey("201") || responses.containsKey("204") || path.endsWith("/default"))
+                        responses.put("409",new ApiResponse().description("CONCURRENT_MODIFICATION").content(media));
+                }
                 if (path.endsWith("/refresh") || path.endsWith("/logout")) {
                     op.addParametersItem(new HeaderParameter().name("Origin").required(true)
                             .description("Exact allowed origin").schema(new StringSchema()));
