@@ -72,6 +72,11 @@ public class ApiDocs {
                 if (op.getTags()!=null && (op.getTags().contains("Departments") || op.getTags().contains("Student profiles"))) {
                     profileAndDepartmentResponses(op, media);
                 }
+                if (op.getTags()!=null && op.getTags().contains("Interviews") && op.getRequestBody()!=null) {
+                    String conflicts="INVALID_STATUS_TRANSITION or CONCURRENT_MODIFICATION";
+                    if (!path.endsWith("/status")) conflicts+=", INTERVIEW_CLASH";
+                    responses.put("409",new ApiResponse().description(conflicts).content(media));
+                }
                 if (op.getTags()!=null && op.getTags().contains("Applications")) {
                     if (responses.containsKey("201")) {
                         responses.put("409",new ApiResponse().description("DUPLICATE_APPLICATION or CONCURRENT_MODIFICATION").content(media));

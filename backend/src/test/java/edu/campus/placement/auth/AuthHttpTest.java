@@ -140,6 +140,229 @@ class AuthHttpTest {
         assertEquals(((LocalDateTime) audit.get("tokenCreated")).plusDays(7),audit.get("tokenExpires"));
     }
 
+    @Nested @Tag("m9Http")
+    class InterviewHttpTest {
+        @Autowired ApplicationContext context;
+        final ApplicationHttpTest fixture=new ApplicationHttpTest();
+        final Instant start=java.time.LocalDate.now(ZoneOffset.UTC).plusDays(3).atTime(5,0).toInstant(ZoneOffset.UTC);
+        final String interviews="recruiters/interviews";
+        long app;
+
+        @BeforeEach void prepare() throws Exception {
+            fixture.prepare();
+            app=fixture.submit();
+            assertEquals(200,fixture.change(app,"SHORTLISTED").statusCode());
+        }
+
+        String schedule(long application) { return "recruiters/applications/"+application+"/interviews"; }
+
+        Map<String,Object> form(Instant at) {
+            var body=new HashMap<String,Object>();
+            body.put("roundName","Technical");
+            body.put("scheduledAt",at.toString());
+            body.put("mode","OFFLINE");
+            body.put("venue","Room 1");
+            return body;
+        }
+
+        long book(Instant at) throws Exception {
+            var response=api("POST",schedule(app),form(at),fixture.recruiter);
+            assertEquals(201,response.statusCode());
+            assertEquals(at.toString(),field(response,"scheduledAt"));
+            return fixture.id(response);
+        }
+
+        HttpResponse<String> status(long id,String value) throws Exception {
+            return api("PATCH",interviews+"/"+id+"/status",Map.of("status",value),fixture.recruiter);
+        }
+
+        @Test void interviewApiDocumentsSecurityAndConflicts() throws Exception {
+            var paths=json.readTree(send(request("GET","/v3/api-docs",null)).body()).get("paths");
+            for (var route:Map.of("recruiters/applications/{id}/interviews","post",interviews,"get",
+                    interviews+"/{id}","put",interviews+"/{id}/status","patch","students/interviews","get").entrySet()) {
+                var op=paths.get("/api/"+route.getKey()).get(route.getValue());
+                assertTrue(op.at("/security/0").has("bearerAuth"));
+                assertTrue(op.get("responses").has("403"));
+                if (!route.getValue().equals("get")) {
+                    var conflict=op.at("/responses/409/description").asString();
+                    assertTrue(conflict.contains("CONCURRENT_MODIFICATION"));
+                    assertEquals(!route.getKey().endsWith("/status"),conflict.contains("INTERVIEW_CLASH"));
+                }
+            }
+        }
+
+        @Test void retryExhaustionRollsBackInterviewHistoryAndNotices() throws Exception {
+            var repo=context.getBean("interviews",Advised.class);
+            var tries=new AtomicInteger();
+            MethodInterceptor fail=call->{
+                var value=call.proceed();
+                if (call.getMethod().getName().equals("saveAndFlush")) {
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override public void beforeCommit(boolean readOnly) {
+                            tries.incrementAndGet();
+                            throw new org.springframework.dao.CannotAcquireLockException("test lock failure");
+                        }
+                    });
+                }
+                return value;
+            };
+            repo.addAdvice(0,fail);
+            try {
+                error(api("POST",schedule(app),form(start),fixture.recruiter),409,"CONCURRENT_MODIFICATION");
+                assertEquals(2,tries.get());
+                assertEquals(0,fixture.count("interviews WHERE application_id=?",app));
+                assertEquals(1,fixture.count("applications WHERE id=? AND status='SHORTLISTED'",app));
+                assertEquals(0,fixture.count("application_status_history WHERE application_id=? AND to_status='INTERVIEW_SCHEDULED'",app));
+                assertEquals(0,fixture.count("notifications WHERE user_id=? AND related_type='INTERVIEW'",fixture.studentUser));
+            } finally { repo.removeAdvice(fail); }
+        }
+
+        @Test void firstRoundTransitionsOnceAndUsesUtcAndAuditedRecruiter() throws Exception {
+            long first=book(start),second=book(start.plusSeconds(3600));
+            assertEquals(1,fixture.count("""
+                    interviews WHERE id=? AND application_id=? AND round_number=1 AND created_by=?
+                    AND duration_minutes=60 AND status='SCHEDULED' AND created_at<=updated_at
+                    """,first,app,fixture.recruiterUser));
+            assertEquals(start,jdbc.queryForObject("SELECT scheduled_at FROM interviews WHERE id=?",
+                    LocalDateTime.class,first).toInstant(ZoneOffset.UTC));
+            assertEquals(1,fixture.count("interviews WHERE id=? AND round_number=2",second));
+            assertEquals(1,fixture.count("""
+                    application_status_history WHERE application_id=? AND from_status='SHORTLISTED'
+                    AND to_status='INTERVIEW_SCHEDULED' AND changed_by IS NULL
+                    """,app));
+            assertNotice(first,"INTERVIEW_SCHEDULED","10:30 IST");
+        }
+
+        void assertNotice(long id,String type,String time) {
+            assertEquals(1,fixture.notices(fixture.studentUser,type,"INTERVIEW",id));
+            assertEquals(1,fixture.count("notifications WHERE type=? AND related_id=? AND message LIKE ?",
+                    type,id,"%"+time+"%"));
+        }
+
+        @Test void rejectsUnshortlistedAndForeignRecruiterAndWrongRole() throws Exception {
+            long other=fixture.id(api("POST","students/jobs/"+fixture.anotherJob()+"/applications",null,fixture.student));
+            error(api("POST",schedule(other),form(start),fixture.recruiter),409,"INVALID_STATUS_TRANSITION");
+            String stranger=actor(Account.Role.RECRUITER);
+            error(api("POST",schedule(app),form(start),stranger),404,"NOT_FOUND");
+            assertEquals(403,api("POST",schedule(app),form(start),fixture.student).statusCode());
+            long id=book(start);
+            error(api("PUT",interviews+"/"+id,form(start),stranger),404,"NOT_FOUND");
+            error(api("PATCH",interviews+"/"+id+"/status",Map.of("status","CANCELLED"),stranger),404,"NOT_FOUND");
+            assertEquals(1,fixture.count("interviews WHERE id=? AND status='SCHEDULED'",id));
+        }
+
+        @Test void scopedListsSoonestFirstWithPagination() throws Exception {
+            book(start.plusSeconds(7200));
+            long earliest=book(start);
+            for (String role:List.of("students","recruiters")) {
+                String path=role+"/interviews?size=1";
+                boolean student=role.equals("students");
+                String own=student?fixture.student:fixture.recruiter;
+                var page=json.readTree(api("GET",path,null,own).body());
+                assertEquals(2,page.get("totalElements").asInt());
+                assertEquals(1,page.get("content").size());
+                assertEquals(earliest,page.get("content").get(0).get("id").asLong());
+                String stranger=actor(student?Account.Role.STUDENT:Account.Role.RECRUITER);
+                assertEquals("0",field(api("GET",path,null,stranger),"totalElements"));
+            }
+        }
+
+        @Test void rejectsInvalidTimesModesDurationAndClientRounds() throws Exception {
+            var missing=form(start);
+            missing.remove("venue");
+            var online=new HashMap<>(missing);
+            online.put("mode","ONLINE");
+            for (var invalid:List.of(missing,online,form(Instant.EPOCH)))
+                error(api("POST",schedule(app),invalid,fixture.recruiter),400,"VALIDATION_FAILED");
+            for (var extra:List.of(Map.of("durationMinutes",14),Map.of("durationMinutes",481),
+                    Map.of("durationMinutes",15.5),Map.of("roundNumber",1),Map.of("meetingLink","https://example.org"),
+                    Map.of("scheduledAt","2027-01-01T10:30:00"))) {
+                var invalid=form(start);
+                invalid.putAll(extra);
+                error(api("POST",schedule(app),invalid,fixture.recruiter),400,"VALIDATION_FAILED");
+            }
+            assertEquals(0,fixture.count("interviews WHERE application_id=?",app));
+            online.put("meetingLink","https://example.org");
+            online.put("durationMinutes",15);
+            long id=fixture.id(api("POST",schedule(app),online,fixture.recruiter));
+            online.put("durationMinutes",481);
+            error(api("PUT",interviews+"/"+id,online,fixture.recruiter),400,"VALIDATION_FAILED");
+            online.put("durationMinutes",480);
+            assertEquals(200,api("PUT",interviews+"/"+id,online,fixture.recruiter).statusCode());
+            assertEquals(0,fixture.notices(fixture.studentUser,"INTERVIEW_RESCHEDULED","INTERVIEW",id));
+        }
+
+        @Test void editExcludesSelfButChecksOtherRoundsAndCancellationKeepsApplication() throws Exception {
+            long first=book(start);
+            book(start.plusSeconds(7200));
+            String path=interviews+"/"+first;
+            error(api("PUT",path,form(start.plusSeconds(3601)),fixture.recruiter),409,"INTERVIEW_CLASH");
+            error(api("PUT",path,form(Instant.EPOCH),fixture.recruiter),400,"VALIDATION_FAILED");
+            var moved=api("PUT",path,form(start.plusSeconds(900)),fixture.recruiter);
+            assertEquals("1",field(moved,"roundNumber"));
+            assertNotice(first,"INTERVIEW_RESCHEDULED","10:45 IST");
+            assertEquals(200,status(first,"CANCELLED").statusCode());
+            assertNotice(first,"INTERVIEW_CANCELLED","10:45 IST");
+            assertEquals(1,fixture.count("applications WHERE id=? AND status='INTERVIEW_SCHEDULED'",app));
+            assertEquals(1,fixture.count("interviews WHERE id=? AND round_number=3",book(start)));
+        }
+
+        @Test void finalStatesCannotBeEditedOrReopenedAndDoNotClash() throws Exception {
+            for (String value:List.of("NO_SHOW","COMPLETED","CANCELLED")) {
+                long id=book(start);
+                error(status(id,"SCHEDULED"),409,"INVALID_STATUS_TRANSITION");
+                assertEquals(value,field(status(id,value),"status"));
+                error(status(id,"COMPLETED"),409,"INVALID_STATUS_TRANSITION");
+                error(api("PUT",interviews+"/"+id,form(start),fixture.recruiter),409,"INVALID_STATUS_TRANSITION");
+            }
+        }
+
+        List<HttpResponse<String>> simultaneous(HttpRequest a,HttpRequest b) throws Exception {
+            var ready=new CountDownLatch(2);
+            var go=new CountDownLatch(1);
+            try (var pool=Executors.newFixedThreadPool(2)) {
+                var results=new ArrayList<Future<HttpResponse<String>>>();
+                for (var req:List.of(a,b)) results.add(pool.submit(()->{
+                    ready.countDown();
+                    assertTrue(go.await(10,TimeUnit.SECONDS));
+                    return send(req);
+                }));
+                assertTrue(ready.await(10,TimeUnit.SECONDS));
+                go.countDown();
+                return List.of(results.get(0).get(30,TimeUnit.SECONDS),results.get(1).get(30,TimeUnit.SECONDS));
+            }
+        }
+
+        HttpRequest booking(long application,Instant at,String recruiter) throws Exception {
+            return request("POST","/api/"+schedule(application),form(at),"Authorization",recruiter);
+        }
+
+        @Test void t05OverlapsAcrossRecruitersSerializeOnStudent() throws Exception {
+            var other=new ApplicationHttpTest();
+            other.prepare();
+            long second=other.id(api("POST",other.apply,null,fixture.student));
+            assertEquals(200,other.change(second,"SHORTLISTED").statusCode());
+            for (int i=0;i<50;i++) {
+                Instant at=start.plusSeconds(i*7200L);
+                var results=simultaneous(booking(app,at,fixture.recruiter),booking(second,at.plusSeconds(3599),other.recruiter));
+                assertEquals(1,results.stream().filter(r->r.statusCode()==201).count());
+                error(results.stream().filter(r->r.statusCode()!=201).findFirst().orElseThrow(),409,"INTERVIEW_CLASH");
+            }
+            assertEquals(50,fixture.count("interviews WHERE application_id IN (?,?)",app,second));
+        }
+
+        @Test void t06BackToBackRacesHaveGaplessRounds() throws Exception {
+            for (int i=0;i<50;i++) {
+                Instant at=start.plusSeconds(i*7200L);
+                var results=simultaneous(booking(app,at,fixture.recruiter),booking(app,at.plusSeconds(3600),fixture.recruiter));
+                for (var result:results) assertEquals(201,result.statusCode());
+            }
+            assertEquals(java.util.stream.IntStream.rangeClosed(1,100).boxed().toList(),
+                    jdbc.queryForList("SELECT round_number FROM interviews WHERE application_id=? ORDER BY round_number",Integer.class,app));
+            assertEquals(1,fixture.count("application_status_history WHERE application_id=? AND to_status='INTERVIEW_SCHEDULED'",app));
+        }
+    }
+
     @Nested @Tag("m8Http")
     class ApplicationHttpTest {
         static final String MINE="students/applications";
