@@ -42,7 +42,7 @@ class SecurityConfig {
             @Value("${CORS_ALLOWED_ORIGINS:}") List<String> origins) {
         var config=new org.springframework.web.cors.CorsConfiguration();
         config.setAllowedOrigins(origins);
-        config.setAllowedMethods(List.of("GET","POST","PUT","PATCH","OPTIONS"));
+        config.setAllowedMethods(List.of("GET","POST","PUT","PATCH","DELETE","OPTIONS"));
         config.setAllowedHeaders(List.of("Authorization","Content-Type"));
         var source=new org.springframework.web.cors.UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/api/**",config);
@@ -62,6 +62,7 @@ class SecurityConfig {
                 .authenticationEntryPoint((r,s,x)->deny(mapper,r,s,ApiFailure.unauthorized()))
                 .accessDeniedHandler((r,s,x)->deny(mapper,r,s,forbidden)))
             .authorizeHttpRequests(a->a.requestMatchers(OPEN).permitAll()
+                .requestMatchers(HttpMethod.GET,"/api/resumes/{id}/download").authenticated()
                 .requestMatchers("/api/admin/**").hasRole("ADMIN").requestMatchers("/api/students/**").hasRole("STUDENT")
                 .requestMatchers("/api/recruiters/**").hasRole("RECRUITER").requestMatchers("/api/drives").hasAnyRole("STUDENT","RECRUITER")
                 .requestMatchers("/api/auth/me","/api/auth/change-password").authenticated().anyRequest().denyAll());
@@ -81,6 +82,10 @@ class SecurityConfig {
                         try {
                             var account=accounts.findById(tokens.subject(header.substring(7))).filter(a->a.active)
                                     .orElseThrow(ApiFailure::unauthorized);
+                            if (path.startsWith("/api/resumes/")) {
+                                req.setAttribute("resumeActor",account.id);
+                                req.setAttribute("resumeRole",account.role.name());
+                            }
                             if (account.mustChangePassword && !path.equals("/api/auth/me") && !path.equals("/api/auth/change-password"))
                                 throw new ApiFailure(HttpStatus.FORBIDDEN,"PASSWORD_CHANGE_REQUIRED","Change the initial password first");
                             var auth=UsernamePasswordAuthenticationToken.authenticated(AuthService.User.of(account),null,

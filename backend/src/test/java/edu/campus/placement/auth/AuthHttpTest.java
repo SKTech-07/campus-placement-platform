@@ -41,8 +41,11 @@ import tools.jackson.databind.JsonNode;
     "JWT_SECRET="+AccessTokensTest.VECTOR,"ADMIN_EMAIL=bootstrap@example.test","ADMIN_PASSWORD=TestOnly9Initial",
     "LOGIN_IP_PER_MINUTE=1000","APP_ALLOWED_ORIGINS=http://localhost:5173"})
 class AuthHttpTest {
+    @org.junit.jupiter.api.io.TempDir static java.nio.file.Path resumeRoot;
     static TestDatabase database;
     @DynamicPropertySource static void database(DynamicPropertyRegistry props) {
+        props.add("storage.type",()->"local");
+        props.add("storage.local.path",()->resumeRoot.toString());
         database=new TestDatabase("http");
         props.add("spring.datasource.url",()->database.url);
         props.add("spring.datasource.username",()->database.username);
@@ -135,6 +138,239 @@ class AuthHttpTest {
             assertFalse(value.isBefore(start) || value.isAfter(end), column+" outside UTC write window: "+value);
         }
         assertEquals(((LocalDateTime) audit.get("tokenCreated")).plusDays(7),audit.get("tokenExpires"));
+    }
+
+    @Nested @Tag("m7")
+    class ResumeHttpTest {
+        static final String MINE="students/me/resumes";
+        final byte[] pdf="%PDF-1.7\nsynthetic document".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        String student;
+        long profile;
+        @Autowired edu.campus.placement.service.storage.StorageService storage;
+        @Autowired edu.campus.placement.core.ResumeCleanup cleanup;
+
+        @BeforeEach void signIn() throws Exception {
+            student=actor(Account.Role.STUDENT);
+            profile=json.readTree(api("GET","students/me",null,student).body()).get("id").asLong();
+        }
+
+        HttpRequest upload(String token,String name,String type,byte[] data) {
+            String boundary=UUID.randomUUID().toString();
+            return HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+"/api/"+MINE))
+                    .header("Authorization",token).header("Content-Type","multipart/form-data; boundary="+boundary)
+                    .POST(HttpRequest.BodyPublishers.concat(
+                        HttpRequest.BodyPublishers.ofString("--"+boundary+"\r\nContent-Disposition: form-data; name=\"file\"; filename=\""+name+
+                                "\"\r\nContent-Type: "+type+"\r\nContent-Length: 5\r\n\r\n"),
+                        HttpRequest.BodyPublishers.ofByteArray(data),
+                        HttpRequest.BodyPublishers.ofString("\r\n--"+boundary+"--\r\n"))).build();
+        }
+
+        long add() throws Exception {
+            var result=send(upload(student,"private.pdf","application/pdf",pdf));
+            assertEquals(201,result.statusCode());
+            assertFalse(result.body().contains("storageKey"));
+            var body=json.readTree(result.body());
+            assertEquals(pdf.length,body.get("sizeBytes").asInt());
+            Instant.parse(body.get("uploadedAt").asString());
+            return body.get("id").asLong();
+        }
+
+        String key(long id) {
+            return jdbc.queryForObject("SELECT storage_key FROM resumes WHERE id=?",String.class,id);
+        }
+
+        List<Long> defaults() {
+            return jdbc.queryForList("SELECT id FROM resumes WHERE student_id=? AND is_default",Long.class,profile);
+        }
+
+        @Test void listPromoteDeleteAndEnforceOwnership() throws Exception {
+            long first=add(), second=add(), last=add();
+            String firstKey=key(first);
+            assertTrue(firstKey.startsWith("resumes/"+profile+"/"));
+            assertTrue(storage.exists(firstKey));
+            assertEquals(List.of(first),defaults());
+            var page=json.readTree(api("GET",MINE+"?size=2&sort=id,asc",null,student).body());
+            assertEquals(3,page.get("totalElements").asInt());
+            assertEquals(2,page.get("content").size());
+            assertTrue(page.at("/content/0/isDefault").asBoolean());
+            assertFalse(page.toString().contains(firstKey));
+            String other=actor(Account.Role.STUDENT);
+            assertEquals(0,json.readTree(api("GET",MINE,null,other).body()).get("totalElements").asInt());
+            error(api("DELETE",MINE+"/"+first,null,other),404,"NOT_FOUND");
+            error(api("PATCH",MINE+"/"+second+"/default",null,other),404,"NOT_FOUND");
+            error(send(upload(actor(Account.Role.RECRUITER),"cv.pdf","application/pdf",pdf)),403,"FORBIDDEN");
+            assertEquals(200,api("PATCH",MINE+"/"+second+"/default",null,student).statusCode());
+            assertEquals(List.of(second),defaults());
+            assertEquals(204,api("DELETE",MINE+"/"+second,null,student).statusCode());
+            assertEquals(List.of(last),defaults());
+            assertEquals(204,api("DELETE",MINE+"/"+first,null,student).statusCode());
+            assertFalse(storage.exists(firstKey));
+            assertEquals(204,api("DELETE",MINE+"/"+last,null,student).statusCode());
+            assertTrue(defaults().isEmpty());
+            assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM resumes WHERE student_id=?",Integer.class,profile));
+        }
+
+        @Test void multipartBoundaryAndInvalidFiles() throws Exception {
+            for (var request : List.of(upload(student,"cv.txt","application/pdf",pdf),
+                    upload(student,"cv.pdf","text/plain",pdf),upload(student,"cv.pdf","application/pdf",new byte[9]))) {
+                error(send(request),415,"UNSUPPORTED_FILE_TYPE");
+            }
+            error(send(upload(student,"../cv.pdf","application/pdf",pdf)),400,"VALIDATION_FAILED");
+            error(send(upload(student,"cv.pdf","application/pdf",Arrays.copyOf(pdf,5242881))),413,"FILE_TOO_LARGE");
+            assertTrue(defaults().isEmpty());
+            var result=send(upload(student,"cv.PDF","application/pdf",Arrays.copyOf(pdf,5242880)));
+            assertEquals(201,result.statusCode());
+            assertEquals(5242880,json.readTree(result.body()).get("sizeBytes").asInt());
+        }
+
+        @Test void accessIsScopedToApplicationAndEveryAttemptIsAudited() throws Exception {
+            long used=add(), other=add();
+            String admin=actor(Account.Role.ADMIN), recruiter=actor(Account.Role.RECRUITER);
+            var company=api("POST","recruiters/companies",companyForm(),recruiter);
+            var job=api("POST","recruiters/jobs",Map.of("title","Developer","jobRole","Engineer","description","Java",
+                    "employmentType","FULL_TIME","location","Campus","applicationDeadline",Instant.now().plusSeconds(86400).toString()),recruiter);
+            long jobId=json.readTree(job.body()).get("id").asLong();
+            assertEquals(200,api("PATCH","admin/companies/"+field(company,"id")+"/approval",Map.of("status","APPROVED"),admin).statusCode());
+            assertEquals(200,api("PATCH","recruiters/jobs/"+jobId+"/status",Map.of("status","PUBLISHED"),recruiter).statusCode());
+            jdbc.update("INSERT INTO applications(student_id,job_id,resume_id,applied_at,updated_at) VALUES (?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))",
+                    profile,jobId,used);
+            long application=jdbc.queryForObject("SELECT id FROM applications WHERE resume_id=?",Long.class,used);
+            error(api("DELETE",MINE+"/"+used,null,student),422,"RESUME_IN_USE");
+            assertTrue(storage.exists(key(used)));
+            var logger=(Logger)LoggerFactory.getLogger("audit.resume");
+            var events=new ListAppender<ILoggingEvent>();
+            events.start();
+            logger.addAppender(events);
+            try {
+                var ids=new HashSet<String>();
+                String path="resumes/"+used+"/download";
+                for (var token : List.of(student,admin,recruiter)) {
+                    var result=api("GET",path,null,token);
+                    assertEquals(200,result.statusCode());
+                    assertEquals("application/pdf",result.headers().firstValue("Content-Type").orElseThrow());
+                    assertArrayEquals(pdf,result.body().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    ids.add(result.headers().firstValue("X-Request-Id").orElseThrow());
+                }
+                for (var denied : List.of(api("GET",path,null,actor(Account.Role.STUDENT)),
+                        api("GET",path,null,actor(Account.Role.RECRUITER)),api("GET","resumes/"+other+"/download",null,recruiter))) {
+                    ids.add(error(denied,404,"NOT_FOUND").get("requestId").asString());
+                }
+                var anonymous=send(request("GET","/api/"+path,null));
+                ids.add(error(anonymous,401,"UNAUTHENTICATED").get("requestId").asString());
+                org.awaitility.Awaitility.await().until(() -> events.list.size()==7);
+                var lines=events.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+                assertEquals(3,lines.stream().filter(l->l.contains("outcome=SUCCESS")).count());
+                assertEquals(4,lines.stream().filter(l->l.contains("outcome=REFUSED")).count());
+                assertTrue(lines.stream().anyMatch(l->l.contains("role=RECRUITER") && l.contains("applicationId="+application)));
+                for (String id : ids) assertEquals(1,lines.stream().filter(l->l.contains("requestId="+id)).count());
+                String log=String.join("\n",lines);
+                assertFalse(log.contains("private.pdf") || log.contains("@") || log.contains(key(used)) || log.contains("synthetic document"));
+            } finally {
+                logger.detachAppender(events);
+                events.stop();
+            }
+        }
+
+        List<HttpResponse<String>> race(List<HttpRequest> requests) throws Exception {
+            var gate=new CyclicBarrier(requests.size());
+            try (var pool=Executors.newFixedThreadPool(requests.size())) {
+                var tasks=requests.stream().map(req -> pool.submit(() -> {
+                    gate.await(10,TimeUnit.SECONDS);
+                    return send(req);
+                })).toList();
+                var results=new ArrayList<HttpResponse<String>>();
+                for (var task:tasks) results.add(task.get(30,TimeUnit.SECONDS));
+                return results;
+            }
+        }
+
+        @Test void concurrentChangesRespectLimitAndDefaultMarker() throws Exception {
+            long first=add(),second=add(),third=add();
+            add();
+            var results=race(List.of(upload(student,"a.pdf","application/pdf",pdf),upload(student,"b.pdf","application/pdf",pdf)));
+            assertEquals(List.of(201,422),results.stream().map(HttpResponse::statusCode).sorted().toList());
+            error(results.stream().filter(r->r.statusCode()==422).findFirst().orElseThrow(),422,"RESUME_LIMIT_REACHED");
+            assertEquals(5,jdbc.queryForObject("SELECT COUNT(*) FROM resumes WHERE student_id=?",Integer.class,profile));
+            assertEquals(List.of(first),defaults());
+            String base="/api/"+MINE+"/";
+            var changes=race(List.of(request("PATCH",base+second+"/default",null,"Authorization",student),
+                    request("DELETE",base+first,null,"Authorization",student),
+                    request("PATCH",base+third+"/default",null,"Authorization",student)));
+            assertEquals(List.of(200,204,200),changes.stream().map(HttpResponse::statusCode).toList());
+            assertEquals(1,defaults().size());
+            assertTrue(Set.of(second,third).contains(defaults().getFirst()));
+        }
+
+        @Test void failedInsertCleansStoredFile() throws Exception {
+            // Only the disposable test schema. Reject this student's INSERT after the storage write.
+            jdbc.execute("ALTER TABLE resumes ADD CONSTRAINT reject_resume CHECK (student_id <> "+profile+")");
+            try {
+                var failure=send(upload(student,"cv.pdf","application/pdf",pdf));
+                assertTrue(Set.of(409,500).contains(failure.statusCode()));
+                assertTrue(java.nio.file.Files.isDirectory(resumeRoot.resolve("resumes/"+profile)));
+                assertTrue(storage.listKeys("resumes/").stream().noneMatch(k->k.key().startsWith("resumes/"+profile+"/")));
+                assertTrue(defaults().isEmpty());
+            } finally {
+                jdbc.execute("ALTER TABLE resumes DROP CHECK reject_resume");
+            }
+        }
+
+        @Test void failureDuringCommitRemovesFlushedUpload(@Autowired ApplicationContext context) throws Exception {
+            var repository=context.getBean("resumes",Advised.class);
+            var stored=new AtomicReference<String>();
+            MethodInterceptor failCommit=invocation -> {
+                Object result=invocation.proceed();
+                if (invocation.getMethod().getName().equals("saveAndFlush")) {
+                    stored.set(jdbc.queryForObject("SELECT storage_key FROM resumes WHERE student_id=?",String.class,profile));
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override public void beforeCommit(boolean readOnly) {
+                            throw new IllegalStateException("Simulated failure during commit");
+                        }
+                    });
+                }
+                return result;
+            };
+            repository.addAdvice(0,failCommit);
+            try {
+                error(send(upload(student,"cv.pdf","application/pdf",pdf)),500,"INTERNAL_ERROR");
+                assertNotNull(stored.get());
+                assertFalse(storage.exists(stored.get()));
+                assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM resumes WHERE student_id=?",Integer.class,profile));
+            } finally {
+                repository.removeAdvice(failCommit);
+            }
+        }
+
+        @Test void reconcileKeepsYoungAndReferencedFiles() throws Exception {
+            String linked=key(add());
+            String old="resumes/"+profile+"/"+UUID.randomUUID()+".pdf";
+            String fresh="resumes/"+profile+"/"+UUID.randomUUID()+".pdf";
+            for (String key : List.of(old,fresh))
+                storage.store(key,new java.io.ByteArrayInputStream(pdf),pdf.length,"application/pdf");
+            for (String key : List.of(linked,old))
+                java.nio.file.Files.setLastModifiedTime(resumeRoot.resolve(key),
+                        java.nio.file.attribute.FileTime.from(Instant.now().minusSeconds(90000)));
+            cleanup.reconcile();
+            assertTrue(storage.exists(linked));
+            assertTrue(storage.exists(fresh));
+            assertFalse(storage.exists(old));
+        }
+
+        @Test void documentsResumeEndpoints() throws Exception {
+            var spec=json.readTree(send(request("GET","/v3/api-docs",null)).body());
+            var paths=spec.get("paths");
+            var mine=paths.get("/api/"+MINE);
+            assertTrue(mine.has("get"));
+            assertTrue(mine.at("/post/responses").has("413"));
+            assertTrue(mine.at("/post/responses").has("415"));
+            assertTrue(mine.at("/post/responses").has("422"));
+            assertTrue(mine.at("/post/requestBody/content").has("multipart/form-data"));
+            assertTrue(paths.get("/api/"+MINE+"/{id}").at("/delete/responses").has("422"));
+            assertTrue(paths.get("/api/"+MINE+"/{id}/default").has("patch"));
+            var download=paths.get("/api/resumes/{id}/download").get("get");
+            assertTrue(download.at("/responses/200/content").has("application/pdf"));
+            assertTrue(download.at("/security/0").has("bearerAuth"));
+        }
     }
 
     @Nested @Tag("sensitiveLogging")
