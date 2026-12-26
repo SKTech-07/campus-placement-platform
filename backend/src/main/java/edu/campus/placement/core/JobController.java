@@ -11,7 +11,6 @@ import edu.campus.placement.common.ApiFailure;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
-import java.sql.Timestamp;
 import java.time.*;
 import java.util.*;
 import org.springframework.context.ApplicationEventPublisher;
@@ -31,8 +30,11 @@ class JobController {
     private final Clock clock;
     private final JdbcTemplate jdbc;
     private final ApplicationEventPublisher events;
+    private final ApplicationService applicationService;
 
-    JobController(Jobs jobs,Companies companies,Drives drives,Departments departments,Clock clock,JdbcTemplate jdbc,ApplicationEventPublisher events) {
+    JobController(Jobs jobs,Companies companies,Drives drives,Departments departments,Clock clock,JdbcTemplate jdbc,
+                  ApplicationEventPublisher events,ApplicationService applicationService) {
+        this.applicationService=applicationService;
         this.jobs=jobs; this.companies=companies; this.drives=drives; this.departments=departments;
         this.clock=clock; this.jdbc=jdbc; this.events=events;
     }
@@ -104,18 +106,8 @@ class JobController {
             checkDrive(attached,job.applicationDeadline);
             job.publishedAt=clock.instant();
         } else if (next==Job.Status.CANCELLED && (job.status==Job.Status.DRAFT || job.status==Job.Status.PUBLISHED)) {
-            if (job.status==Job.Status.PUBLISHED) cancelApplications(id);
+            if (job.status==Job.Status.PUBLISHED) applicationService.cancelApplications(job);
         } else if (!(job.status==Job.Status.PUBLISHED && next==Job.Status.CLOSED)) throw conflict("Invalid job status transition");
         job.status=next; events.publishEvent(new Changed(id,next)); return job.view();
-    }
-    private void cancelApplications(long job) {
-        var now=Timestamp.from(clock.instant());
-        jdbc.query("SELECT id,status FROM applications WHERE job_id=? AND status IN ('APPLIED','UNDER_REVIEW','SHORTLISTED','INTERVIEW_SCHEDULED') ORDER BY id FOR UPDATE",
-                (r,n)->Map.entry(r.getLong(1),r.getString(2)),job).forEach(row->{
-            jdbc.update("INSERT INTO application_status_history(application_id,from_status,to_status,note,changed_at) VALUES(?,?,'REJECTED','JOB_CANCELLED',?)",
-                    row.getKey(),row.getValue(),now);
-            jdbc.update("UPDATE applications SET status='REJECTED',version=version+1,updated_at=? WHERE id=?",now,row.getKey());
-            jdbc.update("UPDATE interviews SET status='CANCELLED',updated_at=? WHERE application_id=? AND status='SCHEDULED'",now,row.getKey());
-        });
     }
 }

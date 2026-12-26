@@ -45,6 +45,7 @@ interface Resumes extends JpaRepository<Resume,Long> {
     Page<Resume> findByStudentId(long studentId, Pageable page);
     long countByStudentId(long studentId);
     Optional<Resume> findByIdAndStudentId(long id,long studentId);
+    Optional<Resume> findByStudentIdAndIsDefaultTrue(long studentId);
     Optional<Resume> findFirstByStudentIdOrderByUploadedAtDescIdDesc(long studentId);
 
     @Modifying

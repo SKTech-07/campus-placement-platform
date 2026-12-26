@@ -72,6 +72,16 @@ public class ApiDocs {
                 if (op.getTags()!=null && (op.getTags().contains("Departments") || op.getTags().contains("Student profiles"))) {
                     profileAndDepartmentResponses(op, media);
                 }
+                if (op.getTags()!=null && op.getTags().contains("Applications")) {
+                    if (responses.containsKey("201")) {
+                        responses.put("409",new ApiResponse().description("DUPLICATE_APPLICATION or CONCURRENT_MODIFICATION").content(media));
+                        responses.put("422",new ApiResponse().description("JOB_NOT_OPEN, DEADLINE_PASSED, PROFILE_INCOMPLETE, NOT_ELIGIBLE or NO_RESUME").content(media));
+                    } else if (path.endsWith("/status") || path.endsWith("/withdraw")) {
+                        String conflicts="INVALID_STATUS_TRANSITION or CONCURRENT_MODIFICATION";
+                        if (path.endsWith("/status")) conflicts+=", OPEN_INTERVIEWS";
+                        responses.put("409",new ApiResponse().description(conflicts).content(media));
+                    }
+                }
                 if (op.getTags()!=null && op.getTags().contains("Resumes")) {
                     responses.put("403",new ApiResponse().description("FORBIDDEN or PASSWORD_CHANGE_REQUIRED").content(media));
                     responses.put("404",new ApiResponse().description("NOT_FOUND, including inaccessible resumes").content(media));

@@ -81,6 +81,8 @@ class Job extends Audited {
     }
 }
 interface Jobs extends JpaRepository<Job,Long>,JpaSpecificationExecutor<Job> {
+    @Lock(LockModeType.PESSIMISTIC_READ) @Query("select j from Job j where j.id=:id")
+    Optional<Job> share(long id);
     Page<Job> findByCompanyId(long id,Pageable page);
     Page<Job> findByCompanyIdAndStatus(long id,Job.Status status,Pageable page);
     Optional<Job> findByIdAndCompanyId(long id,long companyId);

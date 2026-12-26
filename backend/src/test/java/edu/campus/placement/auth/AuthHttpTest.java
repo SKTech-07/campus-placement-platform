@@ -140,6 +140,449 @@ class AuthHttpTest {
         assertEquals(((LocalDateTime) audit.get("tokenCreated")).plusDays(7),audit.get("tokenExpires"));
     }
 
+    @Nested @Tag("m8Http")
+    class ApplicationHttpTest {
+        static final String MINE="students/applications";
+        static final String REVIEW="recruiters/applications/";
+        @Autowired ApplicationContext context;
+        String student,recruiter,apply,applicants;
+        long studentUser,recruiterUser,profile,resume,job;
+
+        @BeforeEach void prepare() throws Exception {
+            student=actor(Account.Role.STUDENT);
+            recruiter=actor(Account.Role.RECRUITER);
+            studentUser=id(api("GET","auth/me",null,student));
+            recruiterUser=id(api("GET","auth/me",null,recruiter));
+            long company=id(api("POST","recruiters/companies",companyForm(),recruiter));
+            profile=prepareStudent(student);
+            resume=resume(profile,true);
+            jdbc.update("""
+                    INSERT INTO job_postings(company_id,title,job_role,description,employment_type,location,
+                      min_cgpa,status,application_deadline,published_at,created_at,updated_at)
+                    VALUES (?,'M8','Engineer','Work','FULL_TIME','Campus',7,'PUBLISHED',
+                      UTC_TIMESTAMP(3)+INTERVAL 1 DAY,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    """,company);
+            job=jdbc.queryForObject("SELECT id FROM job_postings WHERE company_id=?",Long.class,company);
+            apply="students/jobs/"+job+"/applications";
+            applicants="recruiters/jobs/"+job+"/applications";
+        }
+
+        long id(HttpResponse<String> response) {
+            assertTrue(response.statusCode()/100==2,()->response.statusCode()+" "+response.request().uri().getPath());
+            return json.readTree(response.body()).get("id").asLong();
+        }
+
+        long prepareStudent(String token) throws Exception {
+            return id(api("PUT","students/me",Map.of("phone","9876543210","departmentId",1,"degree","BE",
+                    "graduationYear",Year.now(ZoneId.of("Asia/Kolkata")).getValue()+1,
+                    "cgpa",8,"tenthPercentage",80,"twelfthPercentage",85,"activeBacklogs",0),token));
+        }
+
+        long resume(long owner,boolean first) {
+            String key="resumes/"+owner+"/"+UUID.randomUUID()+".pdf";
+            jdbc.update("""
+                    INSERT INTO resumes(student_id,original_file_name,storage_key,content_type,size_bytes,is_default,uploaded_at)
+                    VALUES (?,'cv.pdf',?,'application/pdf',16,?,UTC_TIMESTAMP(3))
+                    """,owner,key,first);
+            return jdbc.queryForObject("SELECT id FROM resumes WHERE storage_key=?",Long.class,key);
+        }
+
+        long submit() throws Exception {
+            var result=api("POST",apply,null,student);
+            assertEquals(201,result.statusCode());
+            return id(result);
+        }
+
+        HttpResponse<String> change(long app,String status) throws Exception {
+            return api("PATCH",REVIEW+app+"/status",Map.of("status",status,"note","Decision"),recruiter);
+        }
+
+        int count(String sql,Object... args) {
+            return jdbc.queryForObject("SELECT COUNT(*) FROM "+sql,Integer.class,args);
+        }
+
+        int notices(long user,String type,String related,long id) {
+            return count("notifications WHERE user_id=? AND type=? AND related_type=? AND related_id=?",user,type,related,id);
+        }
+
+        void interview(long app) {
+            jdbc.update("""
+                    INSERT INTO interviews(application_id,round_number,round_name,scheduled_at,mode,venue,created_by,created_at,updated_at)
+                    VALUES (?,1,'Round',UTC_TIMESTAMP(3),'OFFLINE','Room',?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    """,app,recruiterUser);
+        }
+
+        @Test void defaultResumeInitialHistoryAndNotifications() throws Exception {
+            long app=submit();
+            assertEquals(1,count("""
+                    applications a JOIN application_status_history h ON h.application_id=a.id
+                    WHERE a.id=? AND a.resume_id=? AND a.status='APPLIED' AND a.version=0
+                    AND h.from_status IS NULL AND h.to_status='APPLIED' AND h.changed_by=? AND h.changed_at=a.applied_at
+                    """,app,resume,studentUser));
+            for (long user:List.of(studentUser,recruiterUser))
+                assertEquals(1,notices(user,"APPLICATION_SUBMITTED","APPLICATION",app));
+            error(api("POST",apply,Map.of(),student),409,"DUPLICATE_APPLICATION");
+            assertEquals(1,count("application_status_history WHERE application_id=?",app));
+            error(api("DELETE","students/me/resumes/"+resume,null,student),422,"RESUME_IN_USE");
+        }
+
+        @Test void t01SubmissionChecksCurrentStateAndResumeOwnership() throws Exception {
+            String another=actor(Account.Role.STUDENT);
+            error(api("POST",apply,null,another),422,"PROFILE_INCOMPLETE");
+            long other=prepareStudent(another);
+            error(api("POST",apply,null,another),422,"NO_RESUME");
+            error(api("POST",apply,Map.of("resumeId",resume),another),404,"NOT_FOUND");
+            assertThrows(org.springframework.dao.DataIntegrityViolationException.class,()->jdbc.update("""
+                    INSERT INTO applications(student_id,job_id,resume_id,applied_at,updated_at)
+                    VALUES (?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    """,other,job,resume));
+            jdbc.update("UPDATE student_profiles SET cgpa=6 WHERE id=?",profile);
+            error(api("POST",apply,null,student),422,"NOT_ELIGIBLE");
+            jdbc.update("UPDATE job_postings SET status='CLOSED' WHERE id=?",job);
+            error(api("POST",apply,null,student),422,"JOB_NOT_OPEN");
+            assertEquals(0,count("applications WHERE job_id=?",job));
+        }
+
+        @Test void authorizationFiltersAndLimitedProjection() throws Exception {
+            long selected=resume(profile,false);
+            long app=id(api("POST",apply,Map.of("resumeId",selected),student));
+            String detail=MINE+"/"+app;
+            String other=actor(Account.Role.RECRUITER);
+            String stranger=actor(Account.Role.STUDENT);
+            error(send(request("POST","/api/"+apply,null)),401,"UNAUTHENTICATED");
+            error(api("POST",apply,null,recruiter),403,"FORBIDDEN");
+            error(api("GET",applicants,null,student),403,"FORBIDDEN");
+            error(api("GET",detail,null,stranger),404,"NOT_FOUND");
+            error(api("POST",detail+"/withdraw",null,stranger),404,"NOT_FOUND");
+            error(api("GET",applicants,null,other),404,"NOT_FOUND");
+            error(api("GET",REVIEW+app,null,other),404,"NOT_FOUND");
+            error(api("PATCH",REVIEW+app+"/status",Map.of("status","REJECTED"),other),404,"NOT_FOUND");
+            assertEquals(0,json.readTree(api("GET",MINE,null,stranger).body()).get("totalElements").asInt());
+            for (String route : List.of(MINE,applicants)) {
+                String token=route.equals(MINE)?student:recruiter;
+                assertEquals(0,json.readTree(api("GET",route+"?status=REJECTED",null,token).body()).get("totalElements").asInt());
+                var page=json.readTree(api("GET",route+"?status=APPLIED&size=1",null,token).body());
+                assertEquals(app,page.at("/content/0/id").asLong());
+                if (route.equals(applicants)) assertLimited(page.at("/content/0"));
+            }
+            var result=json.readTree(api("GET",REVIEW+app,null,recruiter).body());
+            assertLimited(result);
+            assertEquals(selected,result.get("resumeId").asLong());
+            assertEquals("APPLIED",result.at("/history/0/toStatus").asString());
+            assertEquals(app,id(api("GET",detail,null,student)));
+        }
+
+        void assertLimited(JsonNode view) {
+            assertEquals(Set.of("fullName","email","phone","departmentName","degree","graduationYear","cgpa",
+                    "tenthPercentage","twelfthPercentage","activeBacklogs","skills","academicVerified"),
+                    view.get("student").propertyNames());
+            for (String key:List.of("userId","studentId","registrationNumber","verifiedBy","verifiedAt","changedBy",
+                    "createdBy","createdAt","updatedAt","storageKey","active","notifications","refreshTokens"))
+                assertFalse(view.toString().contains("\""+key+"\""),key);
+        }
+
+        @Test void recruiterChangesHistoryAndOpenInterviewRules() throws Exception {
+            long app=submit();
+            for (String invalid:List.of("INTERVIEW_SCHEDULED","WITHDRAWN","SELECTED"))
+                error(change(app,invalid),409,"INVALID_STATUS_TRANSITION");
+            for (String status:List.of("UNDER_REVIEW","SHORTLISTED","REJECTED")) {
+                assertEquals(200,change(app,status).statusCode());
+                assertEquals(1,count("application_status_history WHERE application_id=? AND to_status=? AND changed_by=? AND note='Decision'",
+                        app,status,recruiterUser));
+            }
+            assertEquals(3,notices(studentUser,"APPLICATION_STATUS_CHANGED","APPLICATION",app));
+            error(change(app,"SHORTLISTED"),409,"INVALID_STATUS_TRANSITION");
+            error(api("POST",MINE+"/"+app+"/withdraw",null,student),409,"INVALID_STATUS_TRANSITION");
+        }
+
+        @Test void selectionRequiresAllInterviewsClosed() throws Exception {
+            long app=submit();
+            jdbc.update("UPDATE applications SET status='INTERVIEW_SCHEDULED' WHERE id=?",app);
+            interview(app);
+            for (String status:List.of("SELECTED","NOT_SELECTED")) error(change(app,status),409,"OPEN_INTERVIEWS");
+            jdbc.update("UPDATE interviews SET status='COMPLETED' WHERE application_id=?",app);
+            assertEquals(200,change(app,"SELECTED").statusCode());
+            assertEquals(1,count("application_status_history WHERE application_id=? AND to_status='SELECTED' AND changed_by=?",app,recruiterUser));
+            assertEquals("COMPLETED",json.readTree(api("GET",MINE+"/"+app,null,student).body()).at("/interviews/0/status").asString());
+        }
+
+        @Test void t08WithdrawalCancelsInterviewsAndPreventsReapplication() throws Exception {
+            long app=submit();
+            jdbc.update("UPDATE applications SET status='INTERVIEW_SCHEDULED' WHERE id=?",app);
+            interview(app);
+            assertEquals(200,api("POST",MINE+"/"+app+"/withdraw",null,student).statusCode());
+            assertEquals(1,count("interviews WHERE application_id=? AND status='CANCELLED'",app));
+            assertEquals(1,count("application_status_history WHERE application_id=? AND to_status='WITHDRAWN' AND changed_by=?",app,studentUser));
+            assertEquals(1,notices(recruiterUser,"APPLICATION_WITHDRAWN","APPLICATION",app));
+            assertEquals(0,notices(studentUser,"APPLICATION_STATUS_CHANGED","APPLICATION",app));
+            error(api("POST",apply,null,student),409,"DUPLICATE_APPLICATION");
+            assertEquals("WITHDRAWN",field(api("GET",REVIEW+app,null,recruiter),"status"));
+        }
+
+        @Test void cancellationRejectsOnlyOpenApplications() throws Exception {
+            long app=submit();
+            jdbc.update("UPDATE applications SET status='INTERVIEW_SCHEDULED' WHERE id=?",app);
+            interview(app);
+            String other=actor(Account.Role.STUDENT);
+            resume(prepareStudent(other),true);
+            long finished=id(api("POST",apply,null,other));
+            assertEquals(200,change(finished,"REJECTED").statusCode());
+            assertEquals(200,api("PATCH","recruiters/jobs/"+job+"/status",Map.of("status","CANCELLED"),recruiter).statusCode());
+            assertEquals(1,count("applications WHERE id=? AND status='REJECTED' AND version=1",app));
+            assertEquals(1,count("application_status_history WHERE application_id=? AND changed_by IS NULL AND note='JOB_CANCELLED'",app));
+            assertEquals(1,count("interviews WHERE application_id=? AND status='CANCELLED'",app));
+            assertEquals(1,notices(studentUser,"JOB_CANCELLED","JOB",job));
+            assertEquals(1,notices(studentUser,"APPLICATION_STATUS_CHANGED","APPLICATION",app));
+            assertEquals(1,count("notifications WHERE type='JOB_CANCELLED' AND related_id=?",job));
+            assertEquals(2,count("application_status_history WHERE application_id=?",finished));
+        }
+
+        List<HttpResponse<String>> race(HttpRequest a,HttpRequest b) throws Exception {
+            var gate=new CyclicBarrier(2);
+            try (var tasks=Executors.newFixedThreadPool(2)) {
+                var left=tasks.submit(()->{ gate.await(5,TimeUnit.SECONDS); return send(a); });
+                var right=tasks.submit(()->{ gate.await(5,TimeUnit.SECONDS); return send(b); });
+                return List.of(left.get(30,TimeUnit.SECONDS),right.get(30,TimeUnit.SECONDS));
+            }
+        }
+
+        long anotherJob() {
+            String title=UUID.randomUUID().toString();
+            jdbc.update("""
+                    INSERT INTO job_postings(company_id,title,job_role,description,employment_type,location,
+                      status,application_deadline,published_at,created_at,updated_at)
+                    SELECT company_id,?,job_role,description,employment_type,location,
+                      status,application_deadline,published_at,created_at,updated_at FROM job_postings WHERE id=?
+                    """,title,job);
+            return jdbc.queryForObject("SELECT id FROM job_postings WHERE title=?",Long.class,title);
+        }
+
+        @Test void everyPermittedStudentAndRecruiterChangeWritesOneHistoryRow() throws Exception {
+            var transitions=Map.of("APPLIED",List.of("UNDER_REVIEW","SHORTLISTED","REJECTED","WITHDRAWN"),
+                    "UNDER_REVIEW",List.of("SHORTLISTED","REJECTED","WITHDRAWN"),
+                    "SHORTLISTED",List.of("REJECTED","WITHDRAWN"),
+                    "INTERVIEW_SCHEDULED",List.of("SELECTED","NOT_SELECTED","WITHDRAWN"));
+            for (var entry:transitions.entrySet()) for (String next:entry.getValue()) {
+                long current=anotherJob();
+                long app=id(api("POST","students/jobs/"+current+"/applications",null,student));
+                jdbc.update("UPDATE applications SET status=? WHERE id=?",entry.getKey(),app);
+                boolean withdrawal=next.equals("WITHDRAWN");
+                var result=withdrawal ? api("POST",MINE+"/"+app+"/withdraw",null,student) : change(app,next);
+                assertEquals(200,result.statusCode());
+                assertEquals(next,field(result,"status"));
+                assertEquals(1,count("""
+                        application_status_history WHERE application_id=? AND from_status=? AND to_status=? AND changed_by=?
+                        """,app,entry.getKey(),next,withdrawal?studentUser:recruiterUser));
+                assertEquals(2,count("application_status_history WHERE application_id=?",app));
+            }
+        }
+
+        @Test void t03CloseAndApplySerializeAcrossFiftyJobs() throws Exception {
+            for (int round=0;round<50;round++) {
+                long current=anotherJob();
+                String route="students/jobs/"+current+"/applications";
+                var results=race(request("POST","/api/"+route,null,"Authorization",student),
+                        request("PATCH","/api/recruiters/jobs/"+current+"/status",Map.of("status","CLOSED"),"Authorization",recruiter));
+                assertEquals(200,results.get(1).statusCode());
+                boolean accepted=results.getFirst().statusCode()==201;
+                if (!accepted) error(results.getFirst(),422,"JOB_NOT_OPEN");
+                error(api("POST",route,null,student),422,"JOB_NOT_OPEN");
+                assertEquals(accepted?1:0,count("applications WHERE job_id=?",current));
+            }
+        }
+
+        @Test void t04EligibilityUsesProfileCommittedWhileSubmissionWaited() throws Exception {
+            assertTrue(json.readTree(api("GET","students/jobs/"+job+"/eligibility",null,student).body()).get("eligible").asBoolean());
+            var repo=context.getBean("profiles",Advised.class);
+            var atProfile=new CountDownLatch(1);
+            MethodInterceptor observe=call->{
+                if (call.getMethod().getName().equals("lockOwn")) atProfile.countDown();
+                return call.proceed();
+            };
+            repo.addAdvice(0,observe);
+            try (var pool=Executors.newVirtualThreadPerTaskExecutor(); var db=jdbc.getDataSource().getConnection()) {
+                db.setAutoCommit(false);
+                try (var edit=db.prepareStatement("UPDATE student_profiles SET cgpa=6 WHERE id=?")) {
+                    edit.setLong(1,profile);
+                    assertEquals(1,edit.executeUpdate());
+                    var pending=pool.submit(()->api("POST",apply,null,student));
+                    assertTrue(atProfile.await(10,TimeUnit.SECONDS));
+                    db.commit();
+                    error(pending.get(10,TimeUnit.SECONDS),422,"NOT_ELIGIBLE");
+                    assertEquals(0,count("applications WHERE job_id=?",job));
+                } finally { db.rollback(); }
+            } finally { repo.removeAdvice(observe); }
+        }
+
+        @Test void resumeDeleteAndApplyCannotLeaveDanglingReference() throws Exception {
+            var results=race(request("POST","/api/"+apply,Map.of("resumeId",resume),"Authorization",student),
+                    request("DELETE","/api/students/me/resumes/"+resume,null,"Authorization",student));
+            if (results.getFirst().statusCode()==201) {
+                error(results.getLast(),422,"RESUME_IN_USE");
+                assertEquals(1,count("applications WHERE resume_id=?",resume));
+            } else {
+                error(results.getFirst(),404,"NOT_FOUND");
+                assertEquals(204,results.getLast().statusCode());
+                assertEquals(0,count("applications WHERE job_id=?",job));
+            }
+        }
+
+        @Test void uniqueConstraintViolationMapsToDuplicateEvenIfPrecheckMisses() throws Exception {
+            submit();
+            var repo=context.getBean("applications",Advised.class);
+            MethodInterceptor miss=call->call.getMethod().getName().equals("existsByStudentIdAndJobId") ? false : call.proceed();
+            repo.addAdvice(0,miss);
+            try {
+                error(api("POST",apply,null,student),409,"DUPLICATE_APPLICATION");
+                assertEquals(1,count("applications WHERE job_id=?",job));
+            } finally { repo.removeAdvice(miss); }
+        }
+
+        @Test void failedNotificationDoesNotUndoSubmissionOrOtherRecipient() throws Exception {
+            // Reject just one recipient in the disposable schema.
+            jdbc.execute("ALTER TABLE notifications ADD CONSTRAINT reject_delivery CHECK (user_id <> "+studentUser+")");
+            try {
+                long app=submit();
+                assertEquals(0,notices(studentUser,"APPLICATION_SUBMITTED","APPLICATION",app));
+                assertEquals(1,notices(recruiterUser,"APPLICATION_SUBMITTED","APPLICATION",app));
+                assertEquals(1,count("application_status_history WHERE application_id=?",app));
+            } finally {
+                jdbc.execute("ALTER TABLE notifications DROP CHECK reject_delivery");
+            }
+        }
+
+        @Test void t11InactiveDepartmentDoesNotPreventApplying() throws Exception {
+            long department=jdbc.queryForObject("SELECT department_id FROM student_profiles WHERE id=?",Long.class,profile);
+            jdbc.update("INSERT INTO job_eligible_departments(job_id,department_id) VALUES(?,?)",job,department);
+            jdbc.update("UPDATE departments SET active=false WHERE id=?",department);
+            try {
+                assertTrue(submit()>0);
+            } finally {
+                jdbc.update("UPDATE departments SET active=true WHERE id=?",department);
+            }
+        }
+
+        @Test void allSevenEndpointsHaveAuthenticatedApiContracts() throws Exception {
+            var paths=json.readTree(send(request("GET","/v3/api-docs",null)).body()).get("paths");
+            for (var route:Map.of("students/jobs/{id}/applications","post",MINE,"get",MINE+"/{id}","get",
+                    MINE+"/{id}/withdraw","post","recruiters/jobs/{id}/applications","get",
+                    REVIEW+"{id}","get",REVIEW+"{id}/status","patch").entrySet()) {
+                var op=paths.get("/api/"+route.getKey()).get(route.getValue());
+                assertTrue(op.at("/security/0").has("bearerAuth"));
+                assertTrue(op.get("responses").has("401"));
+                assertTrue(op.get("responses").has("403"));
+            }
+        }
+
+        @Test void simultaneousSubmissionsProduceOneApplication() throws Exception {
+            var submit=request("POST","/api/"+apply,null,"Authorization",student);
+            var results=race(submit,submit);
+            assertEquals(List.of(201,409),results.stream().map(HttpResponse::statusCode).sorted().toList());
+            error(results.stream().filter(r->r.statusCode()==409).findFirst().orElseThrow(),409,"DUPLICATE_APPLICATION");
+            assertEquals(1,count("applications WHERE job_id=?",job));
+            assertThrows(org.springframework.dao.DuplicateKeyException.class,()->jdbc.update("""
+                    INSERT INTO applications(student_id,job_id,resume_id,applied_at,updated_at)
+                    VALUES (?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                    """,profile,job,resume));
+        }
+
+        @Test void sharedJobAndExclusiveProfileRemainLockedUntilInsert() throws Exception {
+            var repo=context.getBean("applications",Advised.class);
+            var locked=new CountDownLatch(1);
+            var release=new CountDownLatch(1);
+            MethodInterceptor pause=call->{
+                if (call.getMethod().getName().equals("saveAndFlush")) {
+                    locked.countDown();
+                    assertTrue(release.await(10,TimeUnit.SECONDS));
+                }
+                return call.proceed();
+            };
+            repo.addAdvice(0,pause);
+            try (var pool=Executors.newVirtualThreadPerTaskExecutor()) {
+                var pending=pool.submit(this::submit);
+                try (var db=jdbc.getDataSource().getConnection(); var statement=db.createStatement()) {
+                    assertTrue(locked.await(10,TimeUnit.SECONDS));
+                    db.setAutoCommit(false);
+                    try {
+                        String jobRow="SELECT id FROM job_postings WHERE id="+job;
+                        assertTrue(statement.executeQuery(jobRow+" FOR SHARE NOWAIT").next());
+                        assertEquals(3572,assertThrows(SQLException.class,()->statement.executeQuery(jobRow+" FOR UPDATE NOWAIT")).getErrorCode());
+                        assertEquals(3572,assertThrows(SQLException.class,()->statement.executeQuery(
+                                "SELECT id FROM student_profiles WHERE id="+profile+" FOR SHARE NOWAIT")).getErrorCode());
+                    } finally { db.rollback(); }
+                } finally { release.countDown(); }
+                assertTrue(pending.get(10,TimeUnit.SECONDS)>0);
+            } finally { repo.removeAdvice(pause); }
+        }
+
+        @Test void simultaneousDecisionsDetectStaleVersion() throws Exception {
+            long app=submit();
+            var repo=context.getBean("applications",Advised.class);
+            var ready=new CyclicBarrier(2);
+            MethodInterceptor pause=call->{
+                if (call.getMethod().getName().equals("lock")) ready.await(10,TimeUnit.SECONDS);
+                return call.proceed();
+            };
+            repo.addAdvice(0,pause);
+            try {
+                String path="/api/"+REVIEW+app+"/status";
+                var results=race(request("PATCH",path,Map.of("status","UNDER_REVIEW"),"Authorization",recruiter),
+                        request("PATCH",path,Map.of("status","SHORTLISTED"),"Authorization",recruiter));
+                assertEquals(List.of(200,409),results.stream().map(HttpResponse::statusCode).sorted().toList());
+                error(results.stream().filter(r->r.statusCode()==409).findFirst().orElseThrow(),409,"CONCURRENT_MODIFICATION");
+                assertEquals(2,count("application_status_history WHERE application_id=?",app));
+                assertEquals(1,notices(studentUser,"APPLICATION_STATUS_CHANGED","APPLICATION",app));
+            } finally { repo.removeAdvice(pause); }
+        }
+
+        @Test void oneRetryThenConflictWithNoPartialApplication() throws Exception {
+            var repo=context.getBean("applications",Advised.class);
+            var tries=new AtomicInteger();
+            MethodInterceptor fail=call->{
+                var result=call.proceed();
+                if (call.getMethod().getName().equals("saveAndFlush")) {
+                    tries.incrementAndGet();
+                    throw new org.springframework.dao.CannotAcquireLockException("test lock failure");
+                }
+                return result;
+            };
+            repo.addAdvice(0,fail);
+            try {
+                error(api("POST",apply,null,student),409,"CONCURRENT_MODIFICATION");
+                assertEquals(2,tries.get());
+                assertEquals(0,count("applications WHERE job_id=?",job));
+                assertEquals(0,count("notifications WHERE user_id=?",studentUser));
+            } finally { repo.removeAdvice(fail); }
+        }
+
+        @Test void noNoticesEscapeWhenCommitFailsAfterHistoryAndEvents() throws Exception {
+            var repo=context.getBean("applications",Advised.class);
+            var inserted=new AtomicReference<Long>();
+            MethodInterceptor reject=call->{
+                Object result=call.proceed();
+                if (call.getMethod().getName().equals("saveAndFlush")) {
+                    inserted.set(jdbc.queryForObject("SELECT id FROM applications WHERE job_id=?",Long.class,job));
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override public void beforeCommit(boolean readOnly) {
+                            assertEquals(1,count("application_status_history WHERE application_id=?",inserted.get()));
+                            assertEquals(0,count("notifications WHERE related_type='APPLICATION' AND related_id=?",inserted.get()));
+                            throw new IllegalStateException("Simulated commit failure");
+                        }
+                    });
+                }
+                return result;
+            };
+            repo.addAdvice(0,reject);
+            try {
+                error(api("POST",apply,null,student),500,"INTERNAL_ERROR");
+                assertNotNull(inserted.get());
+                assertEquals(0,count("applications WHERE job_id=?",job));
+                assertEquals(0,count("application_status_history WHERE application_id=?",inserted.get()));
+                assertEquals(0,count("notifications WHERE related_type='APPLICATION' AND related_id=?",inserted.get()));
+            } finally { repo.removeAdvice(reject); }
+        }
+    }
+
     @Nested @Tag("m7")
     class ResumeHttpTest {
         static final String MINE="students/me/resumes";
