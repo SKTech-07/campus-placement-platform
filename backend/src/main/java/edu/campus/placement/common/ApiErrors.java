@@ -63,7 +63,7 @@ public class ApiErrors {
         } else if (ex instanceof MethodArgumentTypeMismatchException mismatch) {
             error = ApiFailure.invalid(mismatch.getName(),"Unsupported parameter value");
             fields = List.of(new Field(mismatch.getName(),error.getMessage()));
-        } else if (ex instanceof PessimisticLockingFailureException) {
+        } else if (ex instanceof PessimisticLockingFailureException || ex instanceof org.springframework.dao.OptimisticLockingFailureException) {
             error = new ApiFailure(HttpStatus.CONFLICT,"CONCURRENT_MODIFICATION","Concurrent change, retry the request");
         } else if (ex instanceof ErrorResponse e) {
             HttpStatus status = HttpStatus.valueOf(e.getStatusCode().value());
